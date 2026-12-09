@@ -10,17 +10,53 @@ from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
 # 1. 페이지 설정 및 버전 정의
-APP_VERSION = "V 1.0"
+APP_VERSION = "V 1.1"
 LAST_UPDATE = "2026.12.09"
 
 st.set_page_config(page_title=f"SMG CP BOM&Checksheet {APP_VERSION}", layout="wide")
 
 def show_updates():
     st.info(f"""
-    **🚀 {APP_VERSION} SMG CP BOM&Checksheet 시스템 오픈 ({LAST_UPDATE})**
-- **CP ASSY BOM 분석 및 체크시트 변환**: 공사명/호기번호 자동 인식, 중요 사양 추출 및 단일 시트 체크시트(.xlsx) 다운로드 지원
-- **실시간 사양 검증**: 업로드 즉시 핵심 자재 명세와 전체 자재 리스트를 웹에서 확인 가능
+    **🚀 {APP_VERSION} A204A MAIN POWER 사양 자동 추출 추가 ({LAST_UPDATE})**
+- **기본 사양 추출**: 현장명(공사명), 호기번호 및 `A204A` 블록 내 `MAIN POWER` 사양 자동 감지
+- **체크시트 반영**: 추출된 `MAIN POWER` 사양이 상단 요약 카드 및 엑셀 체크시트(.xlsx)에 자동 반영
     """)
+
+def extract_a204a_main_power(df, all_text):
+    """A204A 블록에서 MAIN POWER 사양을 정밀 추출"""
+    # 1순위: 테이블(df) 내 A204A가 포함된 행에서 추출
+    a204a_rows = df[df.astype(str).apply(lambda x: x.str.contains('A204A', case=False, na=False)).any(axis=1)]
+    if not a204a_rows.empty:
+        row_texts = []
+        for _, row in a204a_rows.iterrows():
+            cells = [str(v).replace('\n', ' ').strip() for v in row.values if pd.notna(v) and str(v).strip() not in ['', 'None']]
+            row_texts.append(" | ".join(cells))
+        combined = " / ".join(row_texts)
+
+        # MAIN POWER 뒤의 사양 문구 추출 시도
+        mp_match = re.search(r"MAIN\s*POWER\s*[:\-\s]*([^|/]+)", combined, re.IGNORECASE)
+        if mp_match and mp_match.group(1).strip():
+            return mp_match.group(1).strip()
+
+        # 명시적 키워드가 없거나 다른 열에 분리된 경우, A204A와 무관한 숫자/코드 제외 후 사양 텍스트 반환
+        cleaned_cells = [
+            str(v).replace('\n', ' ').strip()
+            for v in a204a_rows.iloc[0].values
+            if pd.notna(v) and str(v).strip() not in ['', 'None'] and 'A204A' not in str(v).upper()
+        ]
+        # 보통 자재내역/규격 컬럼에 MAIN POWER 사양이 들어있음
+        for c in cleaned_cells:
+            if any(k in c.upper() for k in ['MAIN POWER', 'POWER', 'V', 'HZ', 'PH', '상', '전원']):
+                return re.sub(r'^MAIN\s*POWER\s*[:\-\s]*', '', c, flags=re.IGNORECASE).strip()
+        if cleaned_cells:
+            return " / ".join(cleaned_cells)
+
+    # 2순위: 전체 텍스트에서 A204A 주변 라인 검색
+    text_match = re.search(r"A204A[^\n]*?(?:MAIN\s*POWER\s*[:\-\s]*)?([^\n]+)", all_text, re.IGNORECASE)
+    if text_match:
+        return text_match.group(1).strip()
+
+    return "미확인"
 
 def build_checksheet_excel(project, unit, summary_rows, df_core_parts):
     wb = Workbook()
@@ -64,10 +100,10 @@ def build_checksheet_excel(project, unit, summary_rows, df_core_parts):
     ws.row_dimensions[1].height = 22
     ws.row_dimensions[2].height = 32
 
-    # 2. 기본 정보 바
+    # 2. 기본 정보 바 (현장명, 호기번호 기본 반영)
     today_str = datetime.now().strftime("%Y-%m-%d")
     info_grid = [
-        ("공사명", project, "호기번호", unit),
+        ("현장명(공사명)", project, "호기번호", unit),
         ("작성일자", today_str, "검사자", "")
     ]
     for idx, (k1, v1, k2, v2) in enumerate(info_grid, start=4):
@@ -182,9 +218,12 @@ if uploaded_file:
             if table:
                 all_tables.extend(table)
 
-    # 기본 정보 추출
-    project = re.search(r"공사명\s*[:\s]+([^\n]+)", all_text).group(1).strip() if "공사명" in all_text else "미확인"
-    unit = re.search(r"호기번호\s*[:\s]+([A-Z0-9]+)", all_text).group(1).strip() if "호기번호" in all_text else "미확인"
+    # 기본 정보 추출 (공사명 또는 현장명 모두 대응)
+    proj_m = re.search(r"(?:공사명|현장명)\s*[:\s]+([^\n]+)", all_text)
+    project = proj_m.group(1).strip() if proj_m else "미확인"
+
+    unit_m = re.search(r"호기번호\s*[:\s]+([A-Z0-9-]+)", all_text)
+    unit = unit_m.group(1).strip() if unit_m else "미확인"
 
     if all_tables:
         df_raw = pd.DataFrame(all_tables)
@@ -198,10 +237,14 @@ if uploaded_file:
         df = df_raw.iloc[header_idx+1:].reset_index(drop=True).dropna(axis=1, how='all')
         df.columns = [str(c).replace('\n', ' ') for c in df.columns]
 
-        # 기본 요약 항목 (추후 알려주실 중요 자재/사양 항목으로 커스터마이징 예정)
+        # A204A MAIN POWER 추출
+        main_power_val = extract_a204a_main_power(df, all_text)
+
+        # 체크시트 요약 항목 구성
         summary_rows = [
-            {"구분": "기본정보", "항목": "공사명", "추출값": project},
+            {"구분": "기본정보", "항목": "현장명(공사명)", "추출값": project},
             {"구분": "기본정보", "항목": "호기번호", "추출값": unit},
+            {"구분": "전원사양", "항목": "MAIN POWER (A204A)", "추출값": main_power_val},
         ]
 
         # 주요 자재 필터링 키워드 (추후 지정해주실 중요 자재 키워드로 교체 예정)
@@ -228,6 +271,17 @@ if uploaded_file:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
+
+        st.divider()
+
+        # 핵심 사양 카드 영역
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.info(f"🏢 **현장명**\n\n{project}")
+        with c2:
+            st.info(f"🔢 **호기번호**\n\n{unit}")
+        with c3:
+            st.warning(f"⚡ **MAIN POWER (A204A)**\n\n{main_power_val}")
 
         st.divider()
 

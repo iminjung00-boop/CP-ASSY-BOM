@@ -10,17 +10,47 @@ from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
 # 1. 페이지 설정 및 버전 정의
-APP_VERSION = "V 1.2"
+APP_VERSION = "V 1.3"
 LAST_UPDATE = "2026.12.09"
+SPEC_FILE = "PWM 사양.xlsx"
 
 st.set_page_config(page_title=f"SMG CP BOM&Checksheet {APP_VERSION}", layout="wide")
 
 def show_updates():
     st.info(f"""
-    **🚀 {APP_VERSION} 체크시트 구조 단순화 ({LAST_UPDATE})**
-- **체크시트 단일 표 구성**: 임시 '중요 자재 실물 대조' 테이블을 제거하고, 확정된 중요 사양/자재 항목만 순차 누적되는 체크리스트 구조 적용
-- **기본 반영 항목**: 현장명(공사명), 호기번호, `A204A` MAIN POWER 사양
+    **🚀 {APP_VERSION} 도면번호(POWER MATERIAL) 기반 핵심 자재 사양 자동 매칭 적용 ({LAST_UPDATE})**
+- **도면번호 자동 인식**: BOM 내 도면번호(`204...G...`)를 스캔하여 기준 DB(`PWM 사양.xlsx`)와 1:1 자동 대조
+- **사양 자동 추출**: 매칭된 도면번호의 제품명(기종/타입) 및 `MOCK`, `MC`, `ACR`, `NOISE FILTER`, `MCR`, `ICC`, `FUSE` 사양을 체크시트에 자동 반영
     """)
+
+@st.cache_data
+def load_spec_db(file_path):
+    """PWM 사양.xlsx에서 POWER MATERIAL 기준 테이블 로드"""
+    if not os.path.exists(file_path):
+        return {}
+    df_spec = pd.read_excel(file_path, sheet_name="SPEC", header=1)
+    df_spec.columns = [str(c).replace('\n', ' ').strip() for c in df_spec.columns]
+
+    spec_dict = {}
+    target_cols = ["제품명", "MOCK", "MC", "ACR", "NOISE FILTER", "MCR", "ICC", "FUSE"]
+
+    for _, row in df_spec.iterrows():
+        dwg_no = str(row.get("POWER MATERIAL", "")).strip().upper()
+        if not dwg_no or dwg_no in ["NAN", "POWER MATERIAL", "NONE"]:
+            continue
+
+        info = {}
+        for col in target_cols:
+            if col in df_spec.columns and pd.notna(row[col]):
+                val = str(row[col]).strip()
+                if val and val.lower() != "nan":
+                    info[col] = val
+
+        # 동일 도면번호 중복 행이 있을 경우 값이 더 많은 행을 우선 유지
+        if dwg_no not in spec_dict or len(info) > len(spec_dict[dwg_no]):
+            spec_dict[dwg_no] = info
+
+    return spec_dict
 
 def extract_a204a_main_power(df, all_text):
     """A204A 블록에서 MAIN POWER 사양을 정밀 추출"""
@@ -53,6 +83,38 @@ def extract_a204a_main_power(df, all_text):
 
     return "미확인"
 
+def match_drawing_specs(df, all_text, spec_dict):
+    """BOM 데이터에서 도면번호를 인식하여 매칭된 사양 리스트 반환"""
+    if not spec_dict:
+        return []
+
+    # BOM 테이블 전체 셀 텍스트 + 전체 텍스트에서 후보 도면번호 토큰 추출
+    tokens = set()
+    for col in df.columns:
+        for val in df[col].dropna():
+            s = str(val).replace('\n', ' ').strip().upper()
+            # 공백/하이픈 제거 버전과 원본 토큰 모두 검사
+            for tok in re.findall(r"[A-Z0-9\-]+", s):
+                tokens.add(tok)
+                tokens.add(tok.replace("-", ""))
+
+    for tok in re.findall(r"[A-Z0-9\-]+", all_text.upper()):
+        tokens.add(tok)
+        tokens.add(tok.replace("-", ""))
+
+    matched_dwgs = []
+    # 긴 도면번호(예: 20400850G205L01)가 짧은 부분일치보다 먼저 잡히도록 길이순 정렬
+    for dwg_no in sorted(spec_dict.keys(), key=len, reverse=True):
+        dwg_clean = dwg_no.replace("-", "")
+        if dwg_no in tokens or dwg_clean in tokens:
+            if not any(dwg_no in existing for existing in matched_dwgs):
+                matched_dwgs.append(dwg_no)
+
+    results = []
+    for dwg_no in matched_dwgs:
+        results.append((dwg_no, spec_dict[dwg_no]))
+    return results
+
 def build_checksheet_excel(project, unit, summary_rows):
     wb = Workbook()
     ws = wb.active
@@ -66,7 +128,7 @@ def build_checksheet_excel(project, unit, summary_rows):
 
     fill_header = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     fill_sub = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-    fill_warn = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+    fill_highlight = PatternFill(start_color="E9EDF4", end_color="E9EDF4", fill_type="solid")
 
     thin = Side(style="thin", color="808080")
     border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -95,7 +157,7 @@ def build_checksheet_excel(project, unit, summary_rows):
     ws.row_dimensions[1].height = 22
     ws.row_dimensions[2].height = 32
 
-    # 2. 기본 정보 바 (현장명, 호기번호 기본 반영)
+    # 2. 기본 정보 바
     today_str = datetime.now().strftime("%Y-%m-%d")
     info_grid = [
         ("현장명(공사명)", project, "호기번호", unit),
@@ -122,7 +184,7 @@ def build_checksheet_excel(project, unit, summary_rows):
         for c in range(1, 8):
             ws.cell(row=idx, column=c).border = border_all
 
-    # 3. 중요 사양 및 자재 체크리스트 (확정 항목 순차 누적 영역)
+    # 3. 중요 사양 및 자재 체크리스트
     cur_row = 7
     ws.cell(row=cur_row, column=1, value="1. CP ASSY 중요 사양 및 자재 체크리스트").font = font_sec
     cur_row += 1
@@ -140,19 +202,19 @@ def build_checksheet_excel(project, unit, summary_rows):
     for i, item in enumerate(summary_rows, start=1):
         ws.row_dimensions[cur_row].height = 22
         val_str = str(item["추출값"])
-        is_warn = (item["구분"] == "주의사항" and val_str not in ["해당 없음", "미적용"])
+        is_dwg_head = (item["항목"] == "도면번호 (POWER MATERIAL)")
 
         row_vals = [i, item["구분"], item["항목"], val_str, "□", "OK / NG", ""]
         for col_idx, val in enumerate(row_vals, start=1):
             cell = ws.cell(row=cur_row, column=col_idx, value=val)
-            cell.font = font_td_bold if (is_warn and col_idx in [3, 4]) else font_td
+            cell.font = font_td_bold if (is_dwg_head and col_idx in [2, 3, 4]) else font_td
             cell.alignment = align_left if col_idx in [3, 4, 7] else align_center
             cell.border = border_all
-            if is_warn and col_idx in [2, 3, 4]:
-                cell.fill = fill_warn
+            if is_dwg_head and col_idx in [2, 3, 4]:
+                cell.fill = fill_highlight
         cur_row += 1
 
-    col_widths = {1: 8, 2: 15, 3: 24, 4: 38, 5: 10, 6: 12, 7: 22}
+    col_widths = {1: 8, 2: 16, 3: 26, 4: 38, 5: 10, 6: 12, 7: 22}
     for col_idx, width in col_widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -172,6 +234,10 @@ if os.path.exists("logo.png"):
 
 st.title(f"SMG CP BOM&Checksheet {APP_VERSION}")
 show_updates()
+
+spec_db = load_spec_db(SPEC_FILE)
+if not spec_db:
+    st.warning(f"⚠️ 기준 사양 파일(`{SPEC_FILE}`)을 찾을 수 없습니다. GitHub 저장소에 `{SPEC_FILE}` 파일을 업로드해 주세요.")
 
 uploaded_file = st.file_uploader("분석할 CP ASSY BOM PDF 파일을 선택하세요", type="pdf")
 
@@ -197,7 +263,7 @@ if uploaded_file:
         df_raw = pd.DataFrame(all_tables)
         header_idx = 0
         for i, row in df_raw.iterrows():
-            if any(k in str(row.values) for k in ['BLOCK', '자재번호', '자재내역']):
+            if any(k in str(row.values) for k in ['BLOCK', '자재번호', '자재내역', '도면번호']):
                 header_idx = i
                 break
 
@@ -205,58 +271,25 @@ if uploaded_file:
         df = df_raw.iloc[header_idx+1:].reset_index(drop=True).dropna(axis=1, how='all')
         df.columns = [str(c).replace('\n', ' ') for c in df.columns]
 
-        # A204A MAIN POWER 추출
+        # 1) A204A MAIN POWER 추출
         main_power_val = extract_a204a_main_power(df, all_text)
 
-        # =====================================================================
-        # 📋 [체크시트 항목 누적 영역] BOM 확인 후 하나씩 추가합니다.
-        # =====================================================================
+        # 2) 도면번호 기반 사양 매칭 (MOCK, MC, ACR, NOISE FILTER, MCR, ICC, FUSE 등)
+        matched_specs = match_drawing_specs(df, all_text, spec_db)
+
         summary_rows = [
             {"구분": "기본정보", "항목": "현장명(공사명)", "추출값": project},
             {"구분": "기본정보", "항목": "호기번호", "추출값": unit},
             {"구분": "전원사양", "항목": "MAIN POWER (A204A)", "추출값": main_power_val},
         ]
 
-        excel_bytes = build_checksheet_excel(project, unit, summary_rows)
-        safe_project = re.sub(r'[\\/*?:"<>|]', "", project).strip()
-        safe_unit = re.sub(r'[\\/*?:"<>|]', "", unit).strip()
-        excel_filename = f"SMG_CP_Checksheet_{safe_project}_{safe_unit}.xlsx"
-
-        # 상단 헤더 + 엑셀 다운로드 버튼
-        head_col1, head_col2 = st.columns([3, 1])
-        with head_col1:
-            st.header(f"📊 {project} ({unit})")
-        with head_col2:
-            st.write("")
-            st.download_button(
-                label="📋 체크시트 엑셀 다운로드 (.xlsx)",
-                data=excel_bytes,
-                file_name=excel_filename,
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
-
-        st.divider()
-
-        # 핵심 사양 카드 영역
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.info(f"🏢 **현장명**\n\n{project}")
-        with c2:
-            st.info(f"🔢 **호기번호**\n\n{unit}")
-        with c3:
-            st.warning(f"⚡ **MAIN POWER (A204A)**\n\n{main_power_val}")
-
-        st.divider()
-
-        # 현재 체크시트 반영 항목 미리보기
-        st.subheader("📋 체크시트 반영 항목 미리보기")
-        st.table(pd.DataFrame(summary_rows))
-
-        # 전체 자재 리스트 (항목 확인용)
-        st.subheader("📦 전체 자재 리스트")
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-        # 로직 설계용 원본 텍스트 확인창
-        with st.expander("🔍 PDF 원본 텍스트 확인 (사양 추출 규칙 추가용)"):
-            st.text(all_text)
+        if matched_specs:
+            for dwg_no, info in matched_specs:
+                summary_rows.append({"구분": "도면매칭", "항목": "도면번호 (POWER MATERIAL)", "추출값": dwg_no})
+                if "제품명" in info:
+                    summary_rows.append({"구분": "도면매칭", "항목": "제품명 (기종/타입)", "추출값": info["제품명"]})
+                for spec_key in ["MOCK", "MC", "ACR", "NOISE FILTER", "MCR", "ICC", "FUSE"]:
+                    if spec_key in info:
+                        summary_rows.append({"구분": "핵심자재", "항목": spec_key, "추출값": info[spec_key]})
+        else:
+            summary_rows.append({"구분": "도면매칭", "

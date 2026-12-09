@@ -46,7 +46,6 @@ def load_spec_db(file_path):
                 if val and val.lower() != "nan":
                     info[col] = val
 
-        # 동일 도면번호 중복 행이 있을 경우 값이 더 많은 행을 우선 유지
         if dwg_no not in spec_dict or len(info) > len(spec_dict[dwg_no]):
             spec_dict[dwg_no] = info
 
@@ -88,12 +87,10 @@ def match_drawing_specs(df, all_text, spec_dict):
     if not spec_dict:
         return []
 
-    # BOM 테이블 전체 셀 텍스트 + 전체 텍스트에서 후보 도면번호 토큰 추출
     tokens = set()
     for col in df.columns:
         for val in df[col].dropna():
             s = str(val).replace('\n', ' ').strip().upper()
-            # 공백/하이픈 제거 버전과 원본 토큰 모두 검사
             for tok in re.findall(r"[A-Z0-9\-]+", s):
                 tokens.add(tok)
                 tokens.add(tok.replace("-", ""))
@@ -103,7 +100,6 @@ def match_drawing_specs(df, all_text, spec_dict):
         tokens.add(tok.replace("-", ""))
 
     matched_dwgs = []
-    # 긴 도면번호(예: 20400850G205L01)가 짧은 부분일치보다 먼저 잡히도록 길이순 정렬
     for dwg_no in sorted(spec_dict.keys(), key=len, reverse=True):
         dwg_clean = dwg_no.replace("-", "")
         if dwg_no in tokens or dwg_clean in tokens:
@@ -292,4 +288,54 @@ if uploaded_file:
                     if spec_key in info:
                         summary_rows.append({"구분": "핵심자재", "항목": spec_key, "추출값": info[spec_key]})
         else:
-            summary_rows.append({"구분": "도면매칭", "
+            summary_rows.append({"구분": "도면매칭", "항목": "도면번호 매칭 결과", "추출값": "기준표 일치 도면번호 없음"})
+
+        excel_bytes = build_checksheet_excel(project, unit, summary_rows)
+        safe_project = re.sub(r'[\\/*?:"<>|]', "", project).strip()
+        safe_unit = re.sub(r'[\\/*?:"<>|]', "", unit).strip()
+        excel_filename = f"SMG_CP_Checksheet_{safe_project}_{safe_unit}.xlsx"
+
+        # 상단 헤더 + 엑셀 다운로드 버튼
+        head_col1, head_col2 = st.columns([3, 1])
+        with head_col1:
+            st.header(f"📊 {project} ({unit})")
+        with head_col2:
+            st.write("")
+            st.download_button(
+                label="📋 체크시트 엑셀 다운로드 (.xlsx)",
+                data=excel_bytes,
+                file_name=excel_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+
+        st.divider()
+
+        # 핵심 사양 카드 영역
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.info(f"🏢 **현장명**\n\n{project}")
+        with c2:
+            st.info(f"🔢 **호기번호**\n\n{unit}")
+        with c3:
+            st.warning(f"⚡ **MAIN POWER (A204A)**\n\n{main_power_val}")
+        with c4:
+            if matched_specs:
+                dwg_summary = "\n".join([f"**{d}** ({inf.get('제품명', '-')})" for d, inf in matched_specs])
+                st.success(f"📐 **인식된 도면번호**\n\n{dwg_summary}")
+            else:
+                st.error("📐 **인식된 도면번호**\n\n매칭 없음")
+
+        st.divider()
+
+        # 체크시트 반영 항목 미리보기
+        st.subheader("📋 체크시트 반영 항목 미리보기")
+        st.table(pd.DataFrame(summary_rows))
+
+        # 전체 자재 리스트
+        st.subheader("📦 전체 자재 리스트")
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+        # 로직 설계용 원본 텍스트 확인창
+        with st.expander("🔍 PDF 원본 텍스트 확인 (사양 추출 규칙 추가용)"):
+            st.text(all_text)

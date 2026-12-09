@@ -10,21 +10,20 @@ from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
 # 1. 페이지 설정 및 버전 정의
-APP_VERSION = "V 1.1"
+APP_VERSION = "V 1.2"
 LAST_UPDATE = "2026.12.09"
 
 st.set_page_config(page_title=f"SMG CP BOM&Checksheet {APP_VERSION}", layout="wide")
 
 def show_updates():
     st.info(f"""
-    **🚀 {APP_VERSION} A204A MAIN POWER 사양 자동 추출 추가 ({LAST_UPDATE})**
-- **기본 사양 추출**: 현장명(공사명), 호기번호 및 `A204A` 블록 내 `MAIN POWER` 사양 자동 감지
-- **체크시트 반영**: 추출된 `MAIN POWER` 사양이 상단 요약 카드 및 엑셀 체크시트(.xlsx)에 자동 반영
+    **🚀 {APP_VERSION} 체크시트 구조 단순화 ({LAST_UPDATE})**
+- **체크시트 단일 표 구성**: 임시 '중요 자재 실물 대조' 테이블을 제거하고, 확정된 중요 사양/자재 항목만 순차 누적되는 체크리스트 구조 적용
+- **기본 반영 항목**: 현장명(공사명), 호기번호, `A204A` MAIN POWER 사양
     """)
 
 def extract_a204a_main_power(df, all_text):
     """A204A 블록에서 MAIN POWER 사양을 정밀 추출"""
-    # 1순위: 테이블(df) 내 A204A가 포함된 행에서 추출
     a204a_rows = df[df.astype(str).apply(lambda x: x.str.contains('A204A', case=False, na=False)).any(axis=1)]
     if not a204a_rows.empty:
         row_texts = []
@@ -33,32 +32,28 @@ def extract_a204a_main_power(df, all_text):
             row_texts.append(" | ".join(cells))
         combined = " / ".join(row_texts)
 
-        # MAIN POWER 뒤의 사양 문구 추출 시도
         mp_match = re.search(r"MAIN\s*POWER\s*[:\-\s]*([^|/]+)", combined, re.IGNORECASE)
         if mp_match and mp_match.group(1).strip():
             return mp_match.group(1).strip()
 
-        # 명시적 키워드가 없거나 다른 열에 분리된 경우, A204A와 무관한 숫자/코드 제외 후 사양 텍스트 반환
         cleaned_cells = [
             str(v).replace('\n', ' ').strip()
             for v in a204a_rows.iloc[0].values
             if pd.notna(v) and str(v).strip() not in ['', 'None'] and 'A204A' not in str(v).upper()
         ]
-        # 보통 자재내역/규격 컬럼에 MAIN POWER 사양이 들어있음
         for c in cleaned_cells:
             if any(k in c.upper() for k in ['MAIN POWER', 'POWER', 'V', 'HZ', 'PH', '상', '전원']):
                 return re.sub(r'^MAIN\s*POWER\s*[:\-\s]*', '', c, flags=re.IGNORECASE).strip()
         if cleaned_cells:
             return " / ".join(cleaned_cells)
 
-    # 2순위: 전체 텍스트에서 A204A 주변 라인 검색
     text_match = re.search(r"A204A[^\n]*?(?:MAIN\s*POWER\s*[:\-\s]*)?([^\n]+)", all_text, re.IGNORECASE)
     if text_match:
         return text_match.group(1).strip()
 
     return "미확인"
 
-def build_checksheet_excel(project, unit, summary_rows, df_core_parts):
+def build_checksheet_excel(project, unit, summary_rows):
     wb = Workbook()
     ws = wb.active
     ws.title = "CP_ASSY_체크시트"
@@ -127,9 +122,9 @@ def build_checksheet_excel(project, unit, summary_rows, df_core_parts):
         for c in range(1, 8):
             ws.cell(row=idx, column=c).border = border_all
 
-    # 3. 섹션 1: 중요 사양 체크리스트
+    # 3. 중요 사양 및 자재 체크리스트 (확정 항목 순차 누적 영역)
     cur_row = 7
-    ws.cell(row=cur_row, column=1, value="1. CP ASSY 중요 사양 및 주의사항 확인").font = font_sec
+    ws.cell(row=cur_row, column=1, value="1. CP ASSY 중요 사양 및 자재 체크리스트").font = font_sec
     cur_row += 1
 
     headers_sec1 = ["No", "구분", "검사항목", "BOM 기준 사양", "확인", "판정", "비고 / 특이사항"]
@@ -156,33 +151,6 @@ def build_checksheet_excel(project, unit, summary_rows, df_core_parts):
             if is_warn and col_idx in [2, 3, 4]:
                 cell.fill = fill_warn
         cur_row += 1
-
-    # 4. 섹션 2: 중요 자재 실물 확인 리스트
-    cur_row += 1
-    ws.cell(row=cur_row, column=1, value="2. 중요 자재 투입 확인 (실물 대조)").font = font_sec
-    cur_row += 1
-
-    if not df_core_parts.empty:
-        core_cols = list(df_core_parts.columns)[:6]
-        headers_sec2 = core_cols + ["실물확인"]
-        ws.row_dimensions[cur_row].height = 24
-        for col_idx, h in enumerate(headers_sec2, start=1):
-            cell = ws.cell(row=cur_row, column=col_idx, value=h)
-            cell.font = font_th
-            cell.fill = fill_header
-            cell.alignment = align_center
-            cell.border = border_all
-        cur_row += 1
-
-        for _, r in df_core_parts.iterrows():
-            ws.row_dimensions[cur_row].height = 22
-            vals = [str(r[c]) if pd.notna(r[c]) else "" for c in core_cols] + ["□"]
-            for col_idx, val in enumerate(vals, start=1):
-                cell = ws.cell(row=cur_row, column=col_idx, value=val)
-                cell.font = font_td
-                cell.alignment = align_center if col_idx in [1, len(vals)] else align_left
-                cell.border = border_all
-            cur_row += 1
 
     col_widths = {1: 8, 2: 15, 3: 24, 4: 38, 5: 10, 6: 12, 7: 22}
     for col_idx, width in col_widths.items():
@@ -218,7 +186,7 @@ if uploaded_file:
             if table:
                 all_tables.extend(table)
 
-    # 기본 정보 추출 (공사명 또는 현장명 모두 대응)
+    # 기본 정보 추출
     proj_m = re.search(r"(?:공사명|현장명)\s*[:\s]+([^\n]+)", all_text)
     project = proj_m.group(1).strip() if proj_m else "미확인"
 
@@ -240,20 +208,16 @@ if uploaded_file:
         # A204A MAIN POWER 추출
         main_power_val = extract_a204a_main_power(df, all_text)
 
-        # 체크시트 요약 항목 구성
+        # =====================================================================
+        # 📋 [체크시트 항목 누적 영역] BOM 확인 후 하나씩 추가합니다.
+        # =====================================================================
         summary_rows = [
             {"구분": "기본정보", "항목": "현장명(공사명)", "추출값": project},
             {"구분": "기본정보", "항목": "호기번호", "추출값": unit},
             {"구분": "전원사양", "항목": "MAIN POWER (A204A)", "추출값": main_power_val},
         ]
 
-        # 주요 자재 필터링 키워드 (추후 지정해주실 중요 자재 키워드로 교체 예정)
-        target_mask = df.astype(str).apply(
-            lambda x: x.str.contains('INV|PCB|BOARD|MC|NFB|TR|REACTOR|FILTER|RELAY|SMPS', case=False, na=False)
-        ).any(axis=1)
-        df_core_parts = df[target_mask]
-
-        excel_bytes = build_checksheet_excel(project, unit, summary_rows, df_core_parts)
+        excel_bytes = build_checksheet_excel(project, unit, summary_rows)
         safe_project = re.sub(r'[\\/*?:"<>|]', "", project).strip()
         safe_unit = re.sub(r'[\\/*?:"<>|]', "", unit).strip()
         excel_filename = f"SMG_CP_Checksheet_{safe_project}_{safe_unit}.xlsx"
@@ -285,11 +249,11 @@ if uploaded_file:
 
         st.divider()
 
-        # 주요 자재 투입 명세
-        st.subheader("🔘 주요 자재 투입 명세 (임시 필터)")
-        st.dataframe(df_core_parts, use_container_width=True, hide_index=True)
+        # 현재 체크시트 반영 항목 미리보기
+        st.subheader("📋 체크시트 반영 항목 미리보기")
+        st.table(pd.DataFrame(summary_rows))
 
-        # 전체 자재 리스트
+        # 전체 자재 리스트 (항목 확인용)
         st.subheader("📦 전체 자재 리스트")
         st.dataframe(df, use_container_width=True, hide_index=True)
 
